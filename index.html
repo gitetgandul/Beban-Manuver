@@ -121,7 +121,7 @@
                 <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 flex items-center justify-between">
                     <div>
                         <p class="text-xs font-bold text-slate-400 uppercase">Status Sinkronisasi</p>
-                        <h3 id="sync-status-text" class="text-base font-black text-emerald-600 mt-1">Manual / Cloud Ready</h3>
+                        <h3 id="sync-status-text" class="text-base font-black text-emerald-600 mt-1">Cloud Ready</h3>
                     </div>
                     <div class="bg-emerald-50 text-emerald-600 p-4 rounded-2xl"><i class="fa-solid fa-cloud-arrow-up text-xl"></i></div>
                 </div>
@@ -752,6 +752,7 @@
 
         let records = JSON.parse(localStorage.getItem('gandul_records') || '[]');
         let manuverRecords = JSON.parse(localStorage.getItem('gandul_manuver') || '[]');
+        let offlineQueue = JSON.parse(localStorage.getItem('gandul_offline_queue') || '[]');
         
         let chartInstances = { 1: null, 2: null, 3: null };
         let isComparatorActive = false;
@@ -824,6 +825,13 @@
 
             renderAllViews();
             loadDataFromCloudSafe();
+
+            // Cek koneksi berkala setiap 15 detik untuk kirim antrean offline yang tertunda
+            setInterval(() => {
+                if (navigator.onLine && offlineQueue.length > 0) {
+                    processOfflineQueue();
+                }
+            }, 15000);
         });
 
         function showToast(msg) {
@@ -893,7 +901,6 @@
             return [];
         }
 
-        // Sinkronisasi mutlak sesuai Drive tanpa caching tertinggal
         function loadDataFromCloudSafe(isSilent = false) {
             if(!FIXED_GSCRIPT_URL) return;
 
@@ -906,38 +913,44 @@
                     clearTimeout(timeoutId);
                     let hasNewData = false;
 
-                    const newRecords = (data.records || []).map((r, idx) => {
-                        if (!r.id) r.id = 'rec_' + idx + '_' + Date.now();
-                        r.date = cleanDateStr(r.date);
-                        if(r.bays) {
-                            for(let bName in r.bays) {
-                                const cfg = bayConfigs.find(c => c.name === bName);
-                                if(cfg && cfg.maxA > 0) {
-                                    let amp = parseFloat(r.bays[bName].ampere) || 0;
-                                    r.bays[bName].percent = ((amp / cfg.maxA) * 100).toFixed(2) + '%';
+                    // HANYA perbarui jika Cloud benar-benar mengembalikan data records (tidak kosong)
+                    if (data.records && Array.isArray(data.records) && data.records.length > 0) {
+                        const newRecords = data.records.map((r, idx) => {
+                            if (!r.id) r.id = 'rec_' + idx + '_' + Date.now();
+                            r.date = cleanDateStr(r.date);
+                            if(r.bays) {
+                                for(let bName in r.bays) {
+                                    const cfg = bayConfigs.find(c => c.name === bName);
+                                    if(cfg && cfg.maxA > 0) {
+                                        let amp = parseFloat(r.bays[bName].ampere) || 0;
+                                        r.bays[bName].percent = ((amp / cfg.maxA) * 100).toFixed(2) + '%';
+                                    }
                                 }
                             }
+                            return r;
+                        });
+                        
+                        if(JSON.stringify(newRecords) !== JSON.stringify(records)) {
+                            records = newRecords;
+                            localStorage.setItem('gandul_records', JSON.stringify(records));
+                            hasNewData = true;
                         }
-                        return r;
-                    });
-                    
-                    if(JSON.stringify(newRecords) !== JSON.stringify(records)) {
-                        records = newRecords;
-                        localStorage.setItem('gandul_records', JSON.stringify(records));
-                        hasNewData = true;
                     }
 
-                    const newMan = (data.manuverRecords || []).map((m, idx) => {
-                        if (!m.id) m.id = 'man_' + idx + '_' + Date.now();
-                        m.date = cleanDateStr(m.date);
-                        m.steps = parseStepsData(m.steps);
-                        return m;
-                    });
+                    // HANYA perbarui jika data manuver Cloud tidak kosong
+                    if (data.manuverRecords && Array.isArray(data.manuverRecords) && data.manuverRecords.length > 0) {
+                        const newMan = data.manuverRecords.map((m, idx) => {
+                            if (!m.id) m.id = 'man_' + idx + '_' + Date.now();
+                            m.date = cleanDateStr(m.date);
+                            m.steps = parseStepsData(m.steps);
+                            return m;
+                        });
 
-                    if(JSON.stringify(newMan) !== JSON.stringify(manuverRecords)) {
-                        manuverRecords = newMan;
-                        localStorage.setItem('gandul_manuver', JSON.stringify(manuverRecords));
-                        hasNewData = true;
+                        if(JSON.stringify(newMan) !== JSON.stringify(manuverRecords)) {
+                            manuverRecords = newMan;
+                            localStorage.setItem('gandul_manuver', JSON.stringify(manuverRecords));
+                            hasNewData = true;
+                        }
                     }
 
                     if(hasNewData || !isSilent) {
@@ -946,15 +959,66 @@
                     }
 
                     const syncEl = document.getElementById('sync-status-text');
-                    if(syncEl) { syncEl.innerText = "Manual / Cloud Ready"; syncEl.className = "text-base font-black text-emerald-600 mt-1"; }
+                    if(syncEl) {
+                        if(offlineQueue.length > 0) {
+                            syncEl.innerText = `Tertunda (${offlineQueue.length} data)`;
+                            syncEl.className = "text-base font-black text-amber-600 mt-1";
+                            processOfflineQueue();
+                        } else {
+                            syncEl.innerText = "Cloud Ready";
+                            syncEl.className = "text-base font-black text-emerald-600 mt-1";
+                        }
+                    }
                 })
                 .catch(err => {
                     clearTimeout(timeoutId);
                     if(!isSilent) console.log('Mode Offline:', err);
                     const syncEl = document.getElementById('sync-status-text');
-                    if(syncEl) { syncEl.innerText = "Offline Mode"; syncEl.className = "text-base font-black text-amber-600 mt-1"; }
+                    if(syncEl) {
+                        syncEl.innerText = offlineQueue.length > 0 ? `Offline (${offlineQueue.length} antrean)` : "Offline Mode";
+                        syncEl.className = "text-base font-black text-amber-600 mt-1";
+                    }
                     renderAllViews();
                 });
+        }
+
+        function sendPayloadToCloud(payload, onSuccess, onError) {
+            if(!FIXED_GSCRIPT_URL) {
+                if(onError) onError("URL Apps Script kosong");
+                return;
+            }
+
+            fetch(FIXED_GSCRIPT_URL, { 
+                method: 'POST', 
+                mode: 'no-cors', 
+                headers: { 'Content-Type': 'application/json' }, 
+                body: JSON.stringify(payload) 
+            })
+            .then(() => {
+                if(onSuccess) onSuccess();
+            })
+            .catch(err => {
+                if(onError) onError(err);
+            });
+        }
+
+        function processOfflineQueue() {
+            if(offlineQueue.length === 0) return;
+
+            let currentPayload = offlineQueue[0];
+            sendPayloadToCloud(currentPayload, () => {
+                offlineQueue.shift();
+                localStorage.setItem('gandul_offline_queue', JSON.stringify(offlineQueue));
+                showToast("Data tertunda berhasil disinkronkan ke Spreadsheet!");
+                
+                if(offlineQueue.length > 0) {
+                    processOfflineQueue();
+                } else {
+                    loadDataFromCloudSafe(true);
+                }
+            }, (err) => {
+                console.log("Gagal sinkronisasi antrean:", err);
+            });
         }
 
         function renderAllViews() {
@@ -1242,21 +1306,23 @@
 
             if(editIndex !== '') {
                 records[editIndex] = payload;
-                showToast("Data beban berhasil diperbarui!");
+                showToast("Data beban berhasil diperbarui secara lokal!");
                 resetLoadForm();
             } else {
                 records.unshift(payload);
-                showToast("Data beban berhasil disimpan!");
+                showToast("Data beban disimpan secara lokal & masuk antrean sinkronisasi!");
                 document.getElementById('loadForm').reset();
                 document.getElementById('input-date').value = getLocalDateString();
                 buildBayInputs();
             }
 
+            // Simpan ke LocalStorage permanen agar tidak hilang saat refresh
             localStorage.setItem('gandul_records', JSON.stringify(records));
 
-            if(FIXED_GSCRIPT_URL) {
-                fetch(FIXED_GSCRIPT_URL, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).catch(err => console.log(err));
-            }
+            // Masukkan ke antrean offline & langsung coba kirim
+            offlineQueue.push(payload);
+            localStorage.setItem('gandul_offline_queue', JSON.stringify(offlineQueue));
+            processOfflineQueue();
 
             renderAllViews();
             const tabHourMap = { '10.00': 'jam10', '14.00': 'jam14', '19.00': 'jam19' };
@@ -1279,7 +1345,6 @@
 
             const selectedDate = document.getElementById(searchId)?.value || '';
             
-            // Urutkan dari yang terbaru ke terlama
             const sortedRecords = [...records].sort((a, b) => new Date(b.date) - new Date(a.date));
             const filtered = sortedRecords.filter(r => {
                 if(r.hour !== hourFilter) return false;
@@ -1317,7 +1382,6 @@
                     `;
                 }
 
-                // Cari indeks asli berdasarkan ID unik (rec.id) agar tepat sasaran
                 const originalIndex = records.findIndex(r => String(r.id) === String(rec.id));
 
                 htmlCards += `
@@ -1504,11 +1568,12 @@
             manuverRecords.unshift(payload);
             localStorage.setItem('gandul_manuver', JSON.stringify(manuverRecords));
 
-            if(FIXED_GSCRIPT_URL) {
-                fetch(FIXED_GSCRIPT_URL, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).catch(err => console.log(err));
-            }
+            // Masukkan ke antrean offline untuk dikirim saat internet stabil
+            offlineQueue.push(payload);
+            localStorage.setItem('gandul_offline_queue', JSON.stringify(offlineQueue));
+            processOfflineQueue();
 
-            showToast("Catatan manuver berhasil disimpan & dikirim ke Spreadsheet!");
+            showToast("Catatan manuver disimpan secara lokal & masuk antrean sinkronisasi!");
             document.getElementById('manuverForm').reset();
             document.getElementById('man-date').value = getLocalDateString();
             loadDefaultManuverSteps();
@@ -1521,7 +1586,6 @@
             if(!list) return;
             const query = (document.getElementById('search-manuver')?.value || '').toLowerCase();
             
-            // Urutkan dari yang terbaru ke terlama
             const sortedManuver = [...manuverRecords].sort((a, b) => new Date(b.date) - new Date(a.date));
             const filtered = sortedManuver.filter(m => m.desc.toLowerCase().includes(query) || m.bay.toLowerCase().includes(query) || cleanDateStr(m.date).includes(query));
 
